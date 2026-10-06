@@ -234,7 +234,8 @@ export function useDiskScanner() {
                 if (item) items.push(item)
             }
 
-            scanProgress.value = 70 + Math.floor((i / CLEANABLE_RULES.length) * 25)
+            cleanableItems.value = [...items].sort((a, b) => b.size - a.size)
+            scanProgress.value = 25 + Math.floor((i / CLEANABLE_RULES.length) * 45)
         }
 
         items.sort((a, b) => b.size - a.size)
@@ -249,16 +250,14 @@ export function useDiskScanner() {
         console.log('Starting scan...')
 
         try {
+            // 1. 获取磁盘总容量和使用量 (快速，10%)
             scanProgress.value = 10
             const info = await getDiskInfo()
             diskInfo.value = info
-            scanProgress.value = 30
 
-            scanProgress.value = 40
-            folderData.value = await scanDirectoryStructure()
-            scanProgress.value = 60
-
-            scanProgress.value = 70
+            // 2. 优先扫描可清理项目 (20% -> 70%)
+            // 先让用户看到可清理的内容，避免被全盘深度遍历阻塞
+            scanProgress.value = 25
             cleanableItems.value = await scanCleanableItems()
 
             const totalCleanable = cleanableItems.value.reduce((sum: number, item: CleanableItem) => sum + item.size, 0)
@@ -267,13 +266,17 @@ export function useDiskScanner() {
             }
             console.log(`Total cleanable: ${(totalCleanable / 1024 / 1024 / 1024).toFixed(2)} GB`)
 
+            // 3. 扫描 Treemap 磁盘目录树 (70% -> 100%)
+            scanProgress.value = 75
+            folderData.value = await scanDirectoryStructure()
+
             scanProgress.value = 100
         } catch (error) {
             console.error('Scan error:', error)
         } finally {
             setTimeout(() => {
                 isScanning.value = false
-            }, 500)
+            }, 300)
         }
     }
 

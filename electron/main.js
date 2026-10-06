@@ -4,9 +4,61 @@ const fs = require('fs')
 const os = require('os')
 const { exec, spawn } = require('child_process')
 const { autoUpdater } = require('electron-updater')
+const { Worker } = require('worker_threads')
 
 const isDev = !app.isPackaged
 let mainWindow, tray = null
+let scanWorker = null
+let workerTaskId = 0
+const pendingWorkerTasks = new Map()
+
+// 初始化扫描 Worker
+function initScanWorker() {
+    if (scanWorker) return
+    const workerScript = path.join(__dirname, 'scanWorker.js')
+    scanWorker = new Worker(workerScript)
+
+    scanWorker.on('message', (msg) => {
+        if (msg.type === 'scan-c-drive-progress') {
+            mainWindow?.webContents.send('scan-c-drive-progress', msg.data)
+            return
+        }
+
+        const { id, success, result, error } = msg
+        const task = pendingWorkerTasks.get(id)
+        if (task) {
+            pendingWorkerTasks.delete(id)
+            if (success) {
+                task.resolve(result)
+            } else {
+                task.reject(new Error(error || 'Worker task failed'))
+            }
+        }
+    })
+
+    scanWorker.on('error', (err) => {
+        console.error('[ScanWorker Error]', err)
+        for (const [id, task] of pendingWorkerTasks) {
+            task.reject(err)
+        }
+        pendingWorkerTasks.clear()
+        scanWorker = null
+    })
+
+    scanWorker.on('exit', (code) => {
+        console.log('[ScanWorker Exit] code:', code)
+        scanWorker = null
+    })
+}
+
+function runWorkerTask(type, payload) {
+    initScanWorker()
+    const id = ++workerTaskId
+    return new Promise((resolve, reject) => {
+        pendingWorkerTasks.set(id, { resolve, reject })
+        scanWorker.postMessage({ id, type, payload })
+    })
+}
 
 // 配置自动更新
 autoUpdater.autoDownload = false
@@ -516,160 +568,39 @@ ipcMain.handle('get-disk-info', async (e, drive = 'C:') => {
     })
 })
 
-// 精确扫描目录大小
+// 扫描目录大小 (由 Worker 线程处理，完全不阻塞主进程与UI)
 ipcMain.handle('get-dir-size', async (e, dirPath) => {
-    const p = expandEnvVars(dirPath)
-    if (!fs.existsSync(p)) { console.log(`${path.basename(dirPath)}: 不存在`); return 0 }
     try {
-        const size = getDirSizeExact(p) // 无深度限制
+        const size = await runWorkerTask('get-dir-size', { path: dirPath })
         console.log(`${path.basename(dirPath)}: ${(size / 1024 / 1024).toFixed(1)} MB`)
-        return size
-    } catch (e) { return 0 }
+        return size || 0
+    } catch (e) {
+        console.error(`get-dir-size error (${dirPath}):`, e.message)
+        return 0
+    }
 })
-
-// 清理页面扫描取消标志
-let scanCDriveCancelled = false
 
 // 取消清理页面扫描
 ipcMain.handle('cancel-scan-c-drive', async () => {
-    scanCDriveCancelled = true
-    console.log('[SCAN-C] Cancellation requested')
+    if (scanWorker) {
+        scanWorker.terminate()
+        scanWorker = null
+    }
+    console.log('[SCAN-C] Worker terminated upon cancel')
     return { success: true }
 })
 
+// 扫描 C 盘 Treemap (由 Worker 线程处理)
 ipcMain.handle('scan-c-drive', async () => {
-    console.log('Scanning C:...')
-    scanCDriveCancelled = false
-
-    const dirs = [
-        { path: 'C:\\Users', name: 'Users', default: 50e9 },
-        { path: 'C:\\Windows', name: 'Windows', default: 25e9 },
-        { path: 'C:\\Program Files', name: 'Program Files', default: 15e9 },
-        { path: 'C:\\Program Files (x86)', name: 'Program Files (x86)', default: 10e9 },
-        { path: 'C:\\ProgramData', name: 'ProgramData', default: 5e9 }
-    ]
-
-    const results = []
-    let processedCount = 0
-
-    for (const d of dirs) {
-        if (scanCDriveCancelled) break
-        if (!fs.existsSync(d.path)) continue
-
-        // 发送进度
-        mainWindow?.webContents.send('scan-c-drive-progress', {
-            current: d.name,
-            progress: Math.floor((dirs.indexOf(d) / dirs.length) * 100)
-        })
-
-        try {
-            // 获取所有一级子目录
-            const entries = fs.readdirSync(d.path, { withFileTypes: true }).filter(e => e.isDirectory())
-            let total = 0
-            const children = []
-
-            // 并行处理前20个最大的子目录（避免扫描太久）
-            // 先快速获取大小用于排序
-            const subDirs = []
-            for (const sub of entries) {
-                if (scanCDriveCancelled) break
-                try {
-                    // 仅对非隐藏/系统关键目录进行预检查
-                    if (sub.name.startsWith('$') || sub.name === 'System Volume Information') continue
-                    subDirs.push({ name: sub.name, path: path.join(d.path, sub.name) })
-                } catch (e) { }
-            }
-
-            // 限制处理数量，防止卡死
-            const targetSubs = subDirs.slice(0, 15)
-
-            for (const sub of targetSubs) {
-                if (scanCDriveCancelled) break
-
-                // yield 控制权防止 UI 冻结
-                await yieldControl()
-                processedCount++
-
-                try {
-                    const size = getDirSizeExact(sub.path)
-                    if (size > 10 * 1024 * 1024) { // > 10MB
-                        let pushedAsSeparate = false
-
-                        // 如果目录很大 (>1GB)，尝试"炸开"它，将其子目录作为独立的一级项显示
-                        if (size > 1024 * 1024 * 1024) {
-                            try {
-                                const grandEntries = fs.readdirSync(sub.path, { withFileTypes: true })
-                                    .filter(e => e.isDirectory())
-
-                                let grandTotal = 0
-                                for (const grand of grandEntries) {
-                                    if (scanCDriveCancelled) break
-                                    await yieldControl() // yield 防止冻结
-
-                                    try {
-                                        // 忽略系统目录
-                                        if (grand.name === 'AppData' || grand.name.startsWith('.')) continue
-
-                                        const grandPath = path.join(sub.path, grand.name)
-                                        const grandSize = getDirSizeExact(grandPath)
-
-                                        // 如果子文件夹足够大 (>100MB)，直接提升为一级显示
-                                        if (grandSize > 100 * 1024 * 1024) {
-                                            children.push({
-                                                name: `${sub.name}/${grand.name}`, // 显示路径如 "徐/Downloads"
-                                                value: grandSize,
-                                                path: grandPath
-                                            })
-                                            grandTotal += grandSize
-                                        }
-                                    } catch (e) { }
-                                }
-
-                                // 把剩余没被提升的部分作为一个整体
-                                const remaining = size - grandTotal
-                                if (remaining > 10 * 1024 * 1024) {
-                                    children.push({
-                                        name: `${sub.name} (其他)`,
-                                        value: remaining,
-                                        path: sub.path
-                                    })
-                                }
-                                pushedAsSeparate = true
-                            } catch (e) { }
-                        }
-
-                        // 如果没有被炸开，就作为普通一项添加
-                        if (!pushedAsSeparate) {
-                            children.push({
-                                name: sub.name,
-                                value: size,
-                                path: sub.path
-                            })
-                        }
-
-                        total += size
-                    }
-                } catch (e) { }
-            }
-
-            children.sort((a, b) => b.value - a.value)
-            results.push({
-                name: d.name,
-                value: total > 0 ? total : d.default,
-                path: d.path,
-                children: children
-            })
-        } catch (e) { }
+    console.log('Scanning C: via Worker...')
+    try {
+        const results = await runWorkerTask('scan-c-drive')
+        console.log('Scan done via Worker!')
+        return results || []
+    } catch (e) {
+        console.error('scan-c-drive worker error:', e.message)
+        return []
     }
-
-    if (scanCDriveCancelled) {
-        console.log('[SCAN-C] Cancelled')
-        return { cancelled: true, results: [] }
-    }
-
-    results.sort((a, b) => b.value - a.value)
-    console.log('Scan done!')
-    return results
 })
 
 // 智能建议
