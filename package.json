@@ -6,7 +6,7 @@
     "scripts": {
         "dev": "vite",
         "build": "vue-tsc && vite build && electron-builder",
-        "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
+        "electron:dev": "node scripts/dev-electron.js",
         "preview": "vite preview"
     },
     "keywords": [
@@ -20,6 +20,7 @@
     "build": {
         "appId": "com.cleanc.app",
         "productName": "CleanC",
+        "electronDist": "node_modules/electron/dist",
         "directories": {
             "output": "dist"
         },
@@ -64,5 +65,11 @@
         "vite": "^5.0.0",
         "vue-tsc": "^3.1.8",
         "wait-on": "^7.2.0"
+    },
+    "allowScripts": {
+        "electron@28.3.3": true,
+        "esbuild@0.21.5": true,
+        "vue-echarts@6.7.3": true,
+        "vue-demi@0.13.11": true
     }
 }

@@ -84,6 +84,14 @@ export const translations = {
         selectAll: '全选当前列表',
         items: '项',
         deleteSelected: '删除选中项',
+        aiSettings: 'AI 模型设置',
+        aiInvestigateBtn: 'AI 实地排查谨慎项',
+        aiInvestigating: 'AI 调查中...',
+        aiCancelInvestigate: '停止调查',
+        aiSelectClean: '勾选 AI 建议清理',
+        aiVerdictClean: 'AI 建议清理',
+        aiVerdictKeep: 'AI 建议保留',
+        aiVerdictUnsure: 'AI 需确认',
 
         // 管理员
         adminMode: '管理员',
@@ -190,6 +198,14 @@ export const translations = {
         selectAll: 'Select all',
         items: 'items',
         deleteSelected: 'Delete Selected',
+        aiSettings: 'AI Model Settings',
+        aiInvestigateBtn: 'AI Investigate Caution',
+        aiInvestigating: 'AI Investigating...',
+        aiCancelInvestigate: 'Stop',
+        aiSelectClean: 'Select AI Cleanable',
+        aiVerdictClean: 'AI: Safe to Clean',
+        aiVerdictKeep: 'AI: Keep',
+        aiVerdictUnsure: 'AI: Verify',
 
         // Admin
         adminMode: 'Admin',

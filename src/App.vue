@@ -318,7 +318,7 @@
             <button 
               class="btn btn-primary btn-large" 
               @click="startLargeFileScan"
-              :disabled="isAnalyzing"
+              :disabled="isAnalyzing || isInvestigatingAI"
             >
               <span v-if="isAnalyzing" class="spinner"></span>
               <Search :size="18" v-else />
@@ -338,6 +338,9 @@
                 <input type="checkbox" v-model="showExcludeSettings" />
                 {{ t.excludeDirSettings }}
               </label>
+              <button class="btn btn-sm" @click="openAISettingsModal">
+                <Settings :size="14" /> {{ t.aiSettings }}
+              </button>
             </div>
           </div>
           
@@ -379,6 +382,49 @@
               <span>{{ t.foundItems.replace('{count}', String(largeFiles.length)) }}</span>
               <span class="total-size">{{ t.totalResultSize.replace('{size}', formatSize(largeFilesTotalSize)) }}</span>
               <span class="scan-duration" v-if="scanDuration > 0">{{ t.timeTaken.replace('{time}', String(scanDuration)) }}</span>
+            </div>
+          </div>
+
+          <!-- AI 谨慎项实地调查栏 -->
+          <div class="ai-investigate-bar" v-if="cautionLargeFilesCount > 0 || isInvestigatingAI">
+            <div class="ai-bar-left">
+              <Sparkles :size="16" class="ai-sparkle-icon" />
+              <div class="ai-bar-text">
+                <span v-if="isInvestigatingAI">{{ aiInvestigateStatus }}</span>
+                <span v-else-if="aiInvestigatedCount > 0">
+                  {{ lang === 'zh'
+                    ? `已完成 ${aiInvestigatedCount} 项谨慎文件实地调查：AI 建议清理 ${aiCleanableCount} 项（删除时将移至恢复区）`
+                    : `Investigated ${aiInvestigatedCount} caution items: ${aiCleanableCount} recommended to clean (moved to Recovery)` }}
+                </span>
+                <span v-else>
+                  {{ lang === 'zh'
+                    ? `发现 ${cautionLargeFilesCount} 个谨慎项，可由 AI 实地检查路径/时间戳/软件关联后再决定`
+                    : `Found ${cautionLargeFilesCount} caution items. Let AI inspect local context & suggest what can be cleaned.` }}
+                </span>
+              </div>
+            </div>
+            <div class="ai-bar-actions">
+              <button
+                v-if="!isInvestigatingAI && aiCleanableCount > 0"
+                class="btn btn-sm btn-success"
+                @click="selectAICleanable"
+              >
+                {{ t.aiSelectClean }} ({{ aiCleanableCount }})
+              </button>
+              <button
+                v-if="!isInvestigatingAI"
+                class="btn btn-sm btn-ai"
+                @click="startAIInvestigation"
+              >
+                <Sparkles :size="14" /> {{ t.aiInvestigateBtn }} ({{ cautionLargeFilesCount }})
+              </button>
+              <button
+                v-else
+                class="btn btn-sm btn-warning"
+                @click="cancelAIInvestigation"
+              >
+                <X :size="14" /> {{ t.aiCancelInvestigate }}
+              </button>
             </div>
           </div>
 
@@ -433,8 +479,30 @@
               <div class="file-info">
                 <span class="file-name">{{ file.name }}</span>
                 <span class="file-path">{{ file.path }}</span>
+                <div class="ai-investigation-box" v-if="file.aiInvestigation" :class="file.aiInvestigation.verdict">
+                  <div class="ai-reason-line">
+                    <strong>{{ file.aiInvestigation.summary }}</strong>
+                    <span v-if="file.aiInvestigation.reason"> — {{ file.aiInvestigation.reason }}</span>
+                  </div>
+                  <div class="ai-evidence-tags" v-if="file.aiInvestigation.evidenceUsed && file.aiInvestigation.evidenceUsed.length">
+                    <span class="ai-evidence-tag" v-for="(ev, idx) in file.aiInvestigation.evidenceUsed" :key="idx">{{ ev }}</span>
+                  </div>
+                </div>
               </div>
               <span class="file-size">{{ formatSize(file.size) }}</span>
+              <span
+                v-if="file.aiInvestigation"
+                class="ai-verdict-badge"
+                :class="file.aiInvestigation.verdict"
+              >
+                {{
+                  file.aiInvestigation.verdict === 'clean'
+                    ? t.aiVerdictClean
+                    : file.aiInvestigation.verdict === 'keep'
+                      ? t.aiVerdictKeep
+                      : t.aiVerdictUnsure
+                }}
+              </span>
               <span 
                 class="recommendation-badge"
                 :style="{ backgroundColor: file.recommendation.color }"
@@ -497,6 +565,119 @@
       </div>
     </div>
 
+    <!-- AI 模型设置弹窗 -->
+    <div class="modal-overlay" v-if="showAISettingsModal" @click.self="showAISettingsModal = false">
+      <div class="modal ai-settings-modal">
+        <div class="modal-header">
+          <h3><Sparkles :size="18" /> {{ t.aiSettings }}</h3>
+          <button class="modal-close" @click="showAISettingsModal = false">✕</button>
+        </div>
+        <div class="modal-body ai-settings-body">
+          <div class="ai-provider-tabs">
+            <button
+              class="btn btn-sm"
+              :class="{ active: aiConfig.provider === 'openai' }"
+              @click="aiConfig.provider = 'openai'; aiTestResult = null"
+            >
+              OpenAI {{ lang === 'zh' ? '兼容 API' : 'Compatible API' }}
+            </button>
+            <button
+              class="btn btn-sm"
+              :class="{ active: aiConfig.provider === 'ollama' }"
+              @click="aiConfig.provider = 'ollama'; aiTestResult = null; fetchOllamaModels()"
+            >
+              {{ lang === 'zh' ? '本地 Ollama' : 'Local Ollama' }}
+            </button>
+          </div>
+
+          <div v-if="aiConfig.provider === 'openai'" class="ai-form">
+            <div class="ai-field">
+              <label>Base URL</label>
+              <input
+                type="text"
+                v-model="aiConfig.openai.baseUrl"
+                placeholder="https://api.openai.com/v1"
+              />
+              <span class="ai-field-hint">
+                {{ lang === 'zh' ? '支持 OpenAI、DeepSeek、硅基流动、OneAPI 等兼容 /chat/completions 的接口' : 'Supports OpenAI, DeepSeek, OpenRouter, or any OpenAI-compatible endpoint' }}
+              </span>
+            </div>
+            <div class="ai-field">
+              <label>API Key</label>
+              <input
+                type="password"
+                v-model="aiConfig.openai.apiKey"
+                placeholder="sk-..."
+              />
+            </div>
+            <div class="ai-field">
+              <label>{{ lang === 'zh' ? '模型名称' : 'Model' }}</label>
+              <input
+                type="text"
+                v-model="aiConfig.openai.model"
+                placeholder="gpt-4o-mini"
+              />
+            </div>
+          </div>
+
+          <div v-else class="ai-form">
+            <div class="ai-field">
+              <label>Ollama URL</label>
+              <input
+                type="text"
+                v-model="aiConfig.ollama.baseUrl"
+                placeholder="http://127.0.0.1:11434"
+              />
+            </div>
+            <div class="ai-field">
+              <label>{{ lang === 'zh' ? '本地模型名称' : 'Model Name' }}</label>
+              <div class="ai-model-row">
+                <input
+                  type="text"
+                  v-model="aiConfig.ollama.model"
+                  placeholder="qwen2.5:7b"
+                />
+                <button class="btn btn-sm" @click="fetchOllamaModels" :disabled="isFetchingOllamaModels">
+                  {{ isFetchingOllamaModels ? '...' : (lang === 'zh' ? '刷新模型' : 'Refresh') }}
+                </button>
+              </div>
+              <div class="ollama-model-chips" v-if="ollamaModels.length > 0">
+                <button
+                  v-for="m in ollamaModels"
+                  :key="m"
+                  type="button"
+                  class="ollama-chip"
+                  :class="{ active: aiConfig.ollama.model === m }"
+                  @click="aiConfig.ollama.model = m"
+                >
+                  {{ m }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ai-privacy-note">
+            {{ lang === 'zh'
+              ? '🔒 隐私保护：调查仅读取文件路径、时间戳、目录结构、压缩包文件名清单与已安装软件匹配，绝不读取个人文档或媒体正文。'
+              : '🔒 Privacy: Only paths, timestamps, directory layout, archive filenames, and installed app matches are inspected—never file contents.' }}
+          </div>
+
+          <div v-if="aiTestResult" class="ai-test-result" :class="aiTestResult.success ? 'ok' : 'err'">
+            {{ aiTestResult.message }}
+          </div>
+
+          <div class="ai-modal-footer">
+            <button class="btn btn-sm" @click="testAIConfig" :disabled="isTestingAI">
+              {{ isTestingAI ? (lang === 'zh' ? '测试中...' : 'Testing...') : (lang === 'zh' ? '测试连接' : 'Test Connection') }}
+            </button>
+            <button class="btn btn-primary btn-sm" @click="saveAIConfig">
+              {{ lang === 'zh' ? '保存配置' : 'Save' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- About 弹窗 -->
     <div class="modal-overlay" v-if="showAboutModal" @click.self="showAboutModal = false">
       <div class="modal about-modal">
@@ -531,7 +712,7 @@ import { useDiskScanner, type FolderData } from './composables/useDiskScanner'
 import { useLanguage } from './composables/useLanguage'
 import { 
   Brush, Search, Archive, HardDrive, Shield, AlertTriangle,
-  FolderOpen, Trash2, RotateCcw, X, File, Folder
+  FolderOpen, Trash2, RotateCcw, X, File, Folder, Sparkles, Settings
 } from 'lucide-vue-next'
 
 // 注册 ECharts 组件
@@ -575,6 +756,14 @@ const showAboutModal = ref(false)
 const isAdminMode = ref(false)
 
 // 大文件分析状态
+interface AIInvestigationResult {
+  verdict: 'clean' | 'keep' | 'unsure'
+  confidence: 'high' | 'medium' | 'low'
+  summary: string
+  reason: string
+  evidenceUsed: string[]
+}
+
 interface LargeFile {
   path: string
   name: string
@@ -590,6 +779,7 @@ interface LargeFile {
     descriptionEn?: string
   }
   selected?: boolean
+  aiInvestigation?: AIInvestigationResult
 }
 
 const isAnalyzing = ref(false)
@@ -611,6 +801,38 @@ const excludeDirs = ref<string[]>([
 const showExcludeSettings = ref(false)
 const hasScannedOnce = ref(false)
 const isDeletingLargeFiles = ref(false)
+
+// AI 实地调查状态与配置
+const showAISettingsModal = ref(false)
+const isInvestigatingAI = ref(false)
+const aiInvestigateStatus = ref('')
+const isTestingAI = ref(false)
+const isFetchingOllamaModels = ref(false)
+const ollamaModels = ref<string[]>([])
+const aiTestResult = ref<{ success: boolean; message: string } | null>(null)
+const aiConfig = ref({
+  provider: 'openai' as 'openai' | 'ollama',
+  openai: {
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    model: 'gpt-4o-mini'
+  },
+  ollama: {
+    baseUrl: 'http://127.0.0.1:11434',
+    model: 'qwen2.5:7b'
+  }
+})
+
+const cautionLargeFiles = computed(() =>
+  largeFiles.value.filter(f => f.recommendation.level === 'caution')
+)
+const cautionLargeFilesCount = computed(() => cautionLargeFiles.value.length)
+const aiInvestigatedCount = computed(() =>
+  cautionLargeFiles.value.filter(f => !!f.aiInvestigation).length
+)
+const aiCleanableCount = computed(() =>
+  cautionLargeFiles.value.filter(f => f.aiInvestigation?.verdict === 'clean').length
+)
 
 // 计算属性
 const largeFilesTotalSize = computed(() => 
@@ -723,6 +945,161 @@ async function cancelScan() {
   
   analysisStatus.value = lang.value === 'zh' ? '正在取消...' : 'Cancelling...'
   await ipcRenderer.invoke('cancel-scan')
+}
+
+// ========== AI 模型设置与实地调查 ==========
+async function loadAIConfigFromMain() {
+  if (!ipcRenderer) return
+  try {
+    const cfg = await ipcRenderer.invoke('get-ai-config')
+    if (cfg) {
+      aiConfig.value = cfg
+    }
+  } catch (e) {
+    console.error('Failed to load AI config:', e)
+  }
+}
+
+async function openAISettingsModal() {
+  await loadAIConfigFromMain()
+  aiTestResult.value = null
+  showAISettingsModal.value = true
+  if (aiConfig.value.provider === 'ollama') {
+    fetchOllamaModels()
+  }
+}
+
+async function fetchOllamaModels() {
+  if (!ipcRenderer || isFetchingOllamaModels.value) return
+  isFetchingOllamaModels.value = true
+  try {
+    const res = await ipcRenderer.invoke('list-ollama-models', aiConfig.value.ollama.baseUrl)
+    if (res?.success && Array.isArray(res.models)) {
+      ollamaModels.value = res.models
+      if (res.models.length > 0 && !res.models.includes(aiConfig.value.ollama.model)) {
+        aiConfig.value.ollama.model = res.models[0]
+      }
+    }
+  } finally {
+    isFetchingOllamaModels.value = false
+  }
+}
+
+async function testAIConfig() {
+  if (isTestingAI.value) return
+  if (!ipcRenderer) {
+    aiTestResult.value = {
+      success: false,
+      message: lang.value === 'zh'
+        ? '当前运行在普通浏览器中，未连接到 Electron 桌面主进程，无法调用测试接口。请通过桌面端启动。'
+        : 'Not connected to Electron main process. Please launch the Electron desktop window.'
+    }
+    return
+  }
+  isTestingAI.value = true
+  aiTestResult.value = null
+  try {
+    const plainConfig = JSON.parse(JSON.stringify(aiConfig.value))
+    const res = await ipcRenderer.invoke('test-ai-connection', plainConfig)
+    aiTestResult.value = {
+      success: !!res?.success,
+      message: res?.success ? (res.message || 'OK') : (res?.error || 'Failed')
+    }
+    if (res?.models && Array.isArray(res.models)) {
+      ollamaModels.value = res.models
+    }
+  } catch (e: any) {
+    aiTestResult.value = { success: false, message: e?.message || 'Error' }
+  } finally {
+    isTestingAI.value = false
+  }
+}
+
+async function saveAIConfig() {
+  if (!ipcRenderer) {
+    aiTestResult.value = {
+      success: false,
+      message: lang.value === 'zh'
+        ? '当前运行在普通浏览器中（Electron 未成功启动），无法保存配置到本地文件。'
+        : 'Running in browser mode without Electron IPC; cannot save config locally.'
+    }
+    return
+  }
+  const plainConfig = JSON.parse(JSON.stringify(aiConfig.value))
+  const res = await ipcRenderer.invoke('save-ai-config', plainConfig)
+  if (res?.success) {
+    showAISettingsModal.value = false
+  } else {
+    aiTestResult.value = { success: false, message: res?.error || 'Save failed' }
+  }
+}
+
+async function startAIInvestigation() {
+  if (!ipcRenderer || isInvestigatingAI.value) return
+  const targets = cautionLargeFiles.value
+  if (targets.length === 0) return
+
+  isInvestigatingAI.value = true
+  aiInvestigateStatus.value = lang.value === 'zh'
+    ? `正在采集系统上下文，准备实地调查 ${targets.length} 个谨慎项...`
+    : `Collecting system context for ${targets.length} caution items...`
+
+  const progressHandler = (_event: any, data: any) => {
+    if (data.phase === 'investigating') {
+      aiInvestigateStatus.value = lang.value === 'zh'
+        ? `正在实地调查 (${data.current + 1}/${data.total}): ${data.currentName}`
+        : `Investigating (${data.current + 1}/${data.total}): ${data.currentName}`
+    } else if (data.phase === 'item-done' && data.path && data.result) {
+      const target = largeFiles.value.find(f => f.path === data.path)
+      if (target) {
+        target.aiInvestigation = data.result
+      }
+      aiInvestigateStatus.value = lang.value === 'zh'
+        ? `已完成 ${data.current}/${data.total} 项调查`
+        : `Completed ${data.current}/${data.total}`
+    }
+  }
+
+  ipcRenderer.on('ai-investigate-progress', progressHandler)
+
+  try {
+    const plainItems = targets.map(f => ({
+      path: f.path,
+      name: f.name,
+      size: f.size,
+      isDirectory: f.isDirectory,
+      modifiedTime: f.modifiedTime
+    }))
+    const res = await ipcRenderer.invoke('investigate-caution-items', {
+      items: plainItems,
+      lang: lang.value
+    })
+    if (res?.needConfig) {
+      await openAISettingsModal()
+      aiTestResult.value = { success: false, message: res.error }
+    } else if (!res?.success && !res?.cancelled && res?.error) {
+      alert(res.error)
+    }
+  } catch (e: any) {
+    console.error('AI investigation error:', e)
+  } finally {
+    ipcRenderer.off('ai-investigate-progress', progressHandler)
+    isInvestigatingAI.value = false
+  }
+}
+
+async function cancelAIInvestigation() {
+  if (!ipcRenderer || !isInvestigatingAI.value) return
+  aiInvestigateStatus.value = lang.value === 'zh' ? '正在停止调查...' : 'Stopping...'
+  await ipcRenderer.invoke('cancel-ai-investigate')
+}
+
+function selectAICleanable() {
+  largeFiles.value.forEach(f => {
+    if (f.recommendation.level === 'caution' && f.aiInvestigation?.verdict === 'clean') {
+      f.selected = true
+    }
+  })
 }
 
 // 删除选中的大文件

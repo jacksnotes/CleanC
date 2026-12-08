@@ -5,9 +5,18 @@ const os = require('os')
 const { exec, spawn } = require('child_process')
 const { autoUpdater } = require('electron-updater')
 const { Worker } = require('worker_threads')
+const {
+    loadAIConfig,
+    saveAIConfig,
+    testAIConnection,
+    listOllamaModels,
+    getSystemContext,
+    investigateSingleItem
+} = require('./aiInvestigator')
 
 const isDev = !app.isPackaged
 let mainWindow, tray = null
+let trayCreated = false
 let scanWorker = null
 let workerTaskId = 0
 const pendingWorkerTasks = new Map()
@@ -141,6 +150,8 @@ function requestAdminRestart() {
 
         exec(`powershell -Command "${psCommand}"`, (err) => {
             if (!err) {
+                app.isQuitting = true
+                app.releaseSingleInstanceLock()
                 app.quit()
             }
         })
@@ -183,6 +194,8 @@ function requestAdminRestart() {
 
         // 延迟退出
         setTimeout(() => {
+            app.isQuitting = true
+            app.releaseSingleInstanceLock()
             app.quit()
         }, 1000)
     }
@@ -501,6 +514,21 @@ function permanentDeleteFromRecoveryZone(recoveryPath) {
     }
 }
 
+function showMainWindow() {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+        createWindow()
+        return
+    }
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    if (typeof app.focus === 'function') {
+        app.focus({ steal: true })
+    }
+    mainWindow.setAlwaysOnTop(true)
+    mainWindow.focus()
+    mainWindow.setAlwaysOnTop(false)
+}
+
 async function createWindow() {
     mainWindow = new BrowserWindow({
         width: 1280, height: 860, minWidth: 960, minHeight: 680,
@@ -508,34 +536,79 @@ async function createWindow() {
         icon: path.join(__dirname, '../public/favicon.ico'),
         autoHideMenuBar: true,
         webPreferences: { nodeIntegration: true, contextIsolation: false, webSecurity: false },
-        show: false
+        show: true
     })
-    mainWindow.once('ready-to-show', () => mainWindow.show())
+
+    mainWindow.once('ready-to-show', showMainWindow)
+    mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+        console.error(`[Window] did-fail-load (${code}): ${desc} (${url})`)
+        showMainWindow()
+    })
 
     if (isDev) {
-        for (const port of [5173, 5174, 5175, 5176]) {
-            try { await mainWindow.loadURL(`http://localhost:${port}`); console.log(`Loaded from ${port}`); break }
-            catch (e) { continue }
+        const candidateUrls = []
+        if (process.env.VITE_DEV_SERVER_URL) {
+            candidateUrls.push(process.env.VITE_DEV_SERVER_URL)
         }
+        for (const port of [5173, 5174, 5175, 5176]) {
+            candidateUrls.push(`http://127.0.0.1:${port}`, `http://localhost:${port}`)
+        }
+        let loaded = false
+        for (const url of candidateUrls) {
+            try {
+                await mainWindow.loadURL(url)
+                console.log(`Loaded from ${url}`)
+                loaded = true
+                break
+            } catch (e) {
+                continue
+            }
+        }
+        if (!loaded) {
+            console.error('[Window] Failed to load any Vite dev server URL')
+        }
+        showMainWindow()
         mainWindow.webContents.openDevTools()
     } else {
-        mainWindow.loadFile(path.join(__dirname, '../dist/renderer/index.html'))
+        await mainWindow.loadFile(path.join(__dirname, '../dist/renderer/index.html'))
+        showMainWindow()
     }
 
-    mainWindow.on('close', (e) => { if (!app.isQuitting) { e.preventDefault(); mainWindow.hide() } })
+    mainWindow.on('close', (e) => {
+        if (!isDev && trayCreated && !app.isQuitting) {
+            e.preventDefault()
+            mainWindow.hide()
+        } else {
+            app.isQuitting = true
+        }
+    })
 }
 
 function createTray() {
     try {
-        tray = new Tray(nativeImage.createEmpty())
+        const iconCandidates = [
+            path.join(__dirname, '../public/image/32.ico'),
+            path.join(__dirname, '../public/favicon.ico'),
+            path.join(__dirname, '../public/logo.png')
+        ]
+        const iconPath = iconCandidates.find((p) => fs.existsSync(p))
+        const icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty()
+        if (icon.isEmpty()) {
+            console.warn('[Tray] No valid tray icon found, skipping tray creation')
+            return
+        }
+        tray = new Tray(icon)
         tray.setToolTip('CleanC')
         tray.setContextMenu(Menu.buildFromTemplate([
-            { label: '打开', click: () => mainWindow?.show() },
+            { label: '打开', click: () => showMainWindow() },
             { type: 'separator' },
             { label: '退出', click: () => { app.isQuitting = true; app.quit() } }
         ]))
-        tray.on('double-click', () => mainWindow?.show())
-    } catch (e) { }
+        tray.on('double-click', () => showMainWindow())
+        trayCreated = true
+    } catch (e) {
+        console.warn('[Tray] Failed to create tray:', e.message)
+    }
 }
 
 // ========== IPC ==========
@@ -781,6 +854,8 @@ const DELETE_RULES = {
         // 其他开发工具缓存
         /[\\\/]\.nuget$/i,
         /[\\\/]\.gradle[\\\/]caches/i,
+        /[\\\/]\.cargo[\\\/]registry/i,
+        /[\\\/]\.m2[\\\/]repository/i,
         /[\\\/]huggingface$/i,
         /[\\\/]huggingface[\\\/]/i,
         /[\\\/]torch[\\\/]hub$/i,
@@ -1023,7 +1098,8 @@ ipcMain.handle('scan-large-files', async (e, options = {}) => {
                     } else if (entry.isDirectory()) {
                         // 递归扫描子目录，但不直接将目录加入结果
                         // 只有特定类型的"终端"文件夹才添加（缓存、临时文件夹等）
-                        const isTerminalFolder = /^(node_modules|cache|\.cache|__pycache__|\.git|Temp|Logs|CrashDumps|npm-cache|huggingface|torch|\.nuget|Installer|uv)$/i.test(entry.name)
+                        const isTerminalFolder = /^(node_modules|cache|\.cache|__pycache__|\.git|Temp|Logs|CrashDumps|npm-cache|huggingface|torch|\.nuget|Installer|uv|\.pnpm-store)$/i.test(entry.name)
+                            || /[\\\/]\.(cargo[\\\/]registry|gradle[\\\/]caches|m2[\\\/]repository)$/i.test(fullPath)
 
                         if (isTerminalFolder) {
                             // 这些是可以整体删除的文件夹
@@ -1257,16 +1333,147 @@ ipcMain.handle('move-to-recovery-zone', async (e, filePath, isDirectory) => {
     }
 })
 
-// App
-app.whenReady().then(() => {
-    console.log('Admin mode:', isAdmin())
-    ensureRecoveryZone()
-    createWindow()
-    createTray()
-    setupAutoUpdater() // 检查更新
+// ========== AI 谨慎文件实地调查 ==========
+let aiInvestigateAbort = null
+
+ipcMain.handle('get-ai-config', async () => {
+    return loadAIConfig()
 })
 
-app.on('window-all-closed', () => { })
-app.on('activate', () => mainWindow ? mainWindow.show() : createWindow())
+ipcMain.handle('save-ai-config', async (e, config) => {
+    return saveAIConfig(config)
+})
+
+ipcMain.handle('test-ai-connection', async (e, config) => {
+    return await testAIConnection(config || loadAIConfig())
+})
+
+ipcMain.handle('list-ollama-models', async (e, baseUrl) => {
+    return await listOllamaModels(baseUrl)
+})
+
+ipcMain.handle('cancel-ai-investigate', async () => {
+    if (aiInvestigateAbort) {
+        aiInvestigateAbort.abort()
+        aiInvestigateAbort = null
+    }
+    return { success: true }
+})
+
+ipcMain.handle('investigate-caution-items', async (e, payload = {}) => {
+    const items = Array.isArray(payload.items) ? payload.items : []
+    const lang = payload.lang === 'en' ? 'en' : 'zh'
+    const config = loadAIConfig()
+
+    if (items.length === 0) {
+        return { success: true, completed: 0 }
+    }
+
+    if (config.provider === 'openai') {
+        const isLocal = /localhost|127\.0\.0\.1/i.test(config.openai?.baseUrl || '')
+        if (!config.openai?.apiKey?.trim() && !isLocal) {
+            return {
+                success: false,
+                needConfig: true,
+                error: lang === 'en' ? 'Please configure an OpenAI-compatible API Key or switch to Ollama.' : '请先配置 OpenAI 兼容 API Key，或切换为本地 Ollama 模型。'
+            }
+        }
+    }
+
+    aiInvestigateAbort = new AbortController()
+    const signal = aiInvestigateAbort.signal
+
+    try {
+        mainWindow?.webContents.send('ai-investigate-progress', {
+            phase: 'context',
+            current: 0,
+            total: items.length,
+            currentName: ''
+        })
+
+        const systemContext = await getSystemContext()
+        const concurrency = config.provider === 'ollama' ? 1 : 2
+        let nextIndex = 0
+        let completed = 0
+
+        async function workerLoop() {
+            while (nextIndex < items.length && !signal.aborted) {
+                const idx = nextIndex++
+                const item = items[idx]
+
+                mainWindow?.webContents.send('ai-investigate-progress', {
+                    phase: 'investigating',
+                    current: completed,
+                    total: items.length,
+                    currentName: item.name,
+                    path: item.path
+                })
+
+                let result
+                try {
+                    result = await investigateSingleItem(item, config, systemContext, lang, signal)
+                } catch (err) {
+                    if (signal.aborted || err.name === 'AbortError') break
+                    result = {
+                        verdict: 'unsure',
+                        confidence: 'low',
+                        summary: lang === 'en' ? 'Investigation failed' : '调查请求失败',
+                        reason: err.message,
+                        evidenceUsed: []
+                    }
+                }
+
+                if (signal.aborted) break
+                completed++
+
+                mainWindow?.webContents.send('ai-investigate-progress', {
+                    phase: 'item-done',
+                    current: completed,
+                    total: items.length,
+                    currentName: item.name,
+                    path: item.path,
+                    result
+                })
+            }
+        }
+
+        const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => workerLoop())
+        await Promise.all(workers)
+
+        const cancelled = signal.aborted
+        return { success: !cancelled, cancelled, completed }
+    } catch (err) {
+        return { success: false, error: err.message }
+    } finally {
+        aiInvestigateAbort = null
+    }
+})
+
+// App
+const gotSingleInstanceLock = isDev ? true : app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+    app.quit()
+} else {
+    if (!isDev) {
+        app.on('second-instance', () => {
+            showMainWindow()
+        })
+    }
+
+    app.whenReady().then(() => {
+        console.log('Admin mode:', isAdmin())
+        ensureRecoveryZone()
+        createWindow()
+        createTray()
+        setupAutoUpdater() // 检查更新
+    })
+}
+
+app.on('window-all-closed', () => {
+    if (isDev || !trayCreated || app.isQuitting) {
+        app.quit()
+    }
+})
+app.on('activate', () => showMainWindow())
 app.on('before-quit', () => { app.isQuitting = true })
 
